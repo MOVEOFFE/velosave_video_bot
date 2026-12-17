@@ -8,3 +8,7 @@ venv/
 *.mp3
 *.part
 .pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal

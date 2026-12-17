@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config  # noqa: E402
 import downloader  # noqa: E402
 import locales  # noqa: E402
+from database import Database  # noqa: E402
 from url_cache import CachedAudio, CachedVideo, MediaCache, UrlCache  # noqa: E402
 
 
@@ -51,6 +52,23 @@ class TestUrlExtractionAndDomains(unittest.TestCase):
         self.assertEqual(
             downloader.normalize_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+
+    def test_is_long_youtube_candidate(self) -> None:
+        self.assertTrue(
+            downloader.is_long_youtube_candidate("https://www.youtube.com/watch?v=abc")
+        )
+        self.assertTrue(
+            downloader.is_long_youtube_candidate("https://youtu.be/abc")
+        )
+        self.assertFalse(
+            downloader.is_long_youtube_candidate("https://www.youtube.com/shorts/abc")
+        )
+        self.assertFalse(
+            downloader.is_long_youtube_candidate("https://www.tiktok.com/@a/video/1")
+        )
+        self.assertFalse(
+            downloader.is_long_youtube_candidate("https://www.instagram.com/reel/abc/")
         )
 
     def test_supported_group_domains(self) -> None:
@@ -135,7 +153,12 @@ class TestLocalesAndConfig(unittest.TestCase):
             "lang_changed",
             "send_link_prompt",
             "downloading_video",
+            "downloading_video_q",
             "uploading_video",
+            "uploading_carousel",
+            "select_quality",
+            "already_downloading",
+            "already_downloading_short",
             "btn_download_mp3",
             "downloading_audio",
             "link_expired",
@@ -198,6 +221,88 @@ class TestDownloaderMocked(unittest.TestCase):
                 res_large = downloader._download_video_sync("https://youtu.be/abc", tmp_dir)
                 self.assertFalse(res_large.success)
                 self.assertEqual(res_large.error_key, "too_large")
+
+    def test_probe_youtube_sync_short_and_long(self) -> None:
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__.return_value = mock_ydl
+        mock_ydl.extract_info.return_value = {
+            "title": "Short Clip",
+            "duration": 120,
+            "is_live": False,
+        }
+        with patch("downloader.yt_dlp.YoutubeDL", return_value=mock_ydl):
+            res = downloader._probe_youtube_sync("https://youtu.be/short")
+            self.assertFalse(res.is_long)
+
+        mock_ydl.extract_info.return_value = {
+            "title": "Long Podcast",
+            "duration": 1800,
+            "is_live": False,
+            "formats": [
+                {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 15_000_000},
+                {"vcodec": "avc1", "ext": "mp4", "width": 640, "height": 360, "fps": 30, "filesize": 60_000_000},
+                {"vcodec": "avc1", "ext": "mp4", "width": 1280, "height": 720, "fps": 30, "filesize": 200_000_000},
+            ],
+        }
+        with patch("downloader.yt_dlp.YoutubeDL", return_value=mock_ydl), patch(
+            "downloader.config.MAX_FILE_SIZE_MB", 1950
+        ):
+            res_long = downloader._probe_youtube_sync("https://youtu.be/long")
+            self.assertTrue(res_long.is_long)
+            heights = [q.height for q in (res_long.qualities or [])]
+            self.assertEqual(heights, [360, 720])
+
+    def test_resolve_downloaded_file_skips_thumbnails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            thumb_path = os.path.join(tmp_dir, "abc.webp")
+            video_path = os.path.join(tmp_dir, "abc.mp4")
+            with open(thumb_path, "wb") as f:
+                f.write(b"1" * 50000)
+            with open(video_path, "wb") as f:
+                f.write(b"2" * 1000)
+
+            mock_ydl = MagicMock()
+            mock_ydl.prepare_filename.return_value = os.path.join(tmp_dir, "abc.webm")
+            resolved = downloader._resolve_downloaded_file(mock_ydl, {}, tmp_dir)
+            self.assertEqual(resolved, video_path)
+
+
+class TestDatabase(unittest.TestCase):
+    def test_database_persistence_and_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            test_db = Database(Path(tmp_dir) / "test.db")
+            try:
+                test_db.upsert_user(101, "alice", "Alice")
+                test_db.upsert_user(102, "bob", "Bob")
+                test_db.set_user_lang(101, "en")
+                self.assertEqual(test_db.get_user_lang(101), "en")
+
+                test_db.mark_user_blocked(102, True)
+                self.assertEqual(test_db.get_active_user_ids(), [101])
+
+                test_db.upsert_chat(-1001, "Test Group")
+                test_db.log_download(101, 101, "video")
+                test_db.log_download(101, -1001, "carousel")
+                test_db.log_download(101, 101, "audio")
+
+                test_db.put_url_token("tok1", "https://youtu.be/abc")
+                self.assertEqual(test_db.get_url_token("tok1"), "https://youtu.be/abc")
+
+                test_db.put_cached_video("v:720:https://youtu.be/abc", "file_123", 1280, 720, 60)
+                cached = test_db.get_cached_video("v:720:https://youtu.be/abc")
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached["file_id"], "file_123")
+
+                s = test_db.get_stats()
+                self.assertEqual(s["users_total"], 2)
+                self.assertEqual(s["groups_total"], 1)
+                self.assertEqual(s["videos_total"], 1)
+                self.assertEqual(s["carousels_total"], 1)
+                self.assertEqual(s["audios_total"], 1)
+                self.assertEqual(s["cached_media_total"], 1)
+                self.assertEqual(s["cached_urls_total"], 1)
+            finally:
+                test_db.close()
 
 
 if __name__ == "__main__":

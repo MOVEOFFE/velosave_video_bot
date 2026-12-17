@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from database import db
+
 _RU_LANG_PREFIXES = ("ru", "uk", "be", "kk")
 
 TEXTS: dict[str, dict[str, str]] = {
@@ -31,7 +33,12 @@ TEXTS: dict[str, dict[str, str]] = {
         "lang_changed": "✅ Язык изменён на <b>Русский</b>.",
         "send_link_prompt": "🔗 Пожалуйста, пришли ссылку на видео (например, из TikTok, Instagram Reels или YouTube Shorts).",
         "downloading_video": "⏳ Скачиваю видео...",
+        "downloading_video_q": "⏳ Скачиваю видео ({quality}p)...",
         "uploading_video": "📤 Отправляю видео в Telegram ({size_mb:.1f} МБ)...",
+        "uploading_carousel": "📤 Отправляю альбом ({count} шт.)...",
+        "select_quality": "🎬 <b>{title}</b>\n⏱ Длительность: <code>{duration_str}</code>\n\nВыбери качество для скачивания:",
+        "already_downloading": "⏳ Подожди завершения текущей загрузки, прежде чем запускать новую.",
+        "already_downloading_short": "⏳ Дождись завершения текущей загрузки!",
         "btn_download_mp3": "🎵 Скачать аудио (MP3)",
         "downloading_audio": "🎵 Извлекаю аудио (MP3)...",
         "link_expired": "⚠️ Ссылка устарела. Отправь её заново, чтобы скачать MP3.",
@@ -68,7 +75,12 @@ TEXTS: dict[str, dict[str, str]] = {
         "lang_changed": "✅ Language changed to <b>English</b>.",
         "send_link_prompt": "🔗 Please send a video link (for example, from TikTok, Instagram Reels, or YouTube Shorts).",
         "downloading_video": "⏳ Downloading video...",
+        "downloading_video_q": "⏳ Downloading video ({quality}p)...",
         "uploading_video": "📤 Uploading video to Telegram ({size_mb:.1f} MB)...",
+        "uploading_carousel": "📤 Uploading album ({count} items)...",
+        "select_quality": "🎬 <b>{title}</b>\n⏱ Duration: <code>{duration_str}</code>\n\nChoose download quality:",
+        "already_downloading": "⏳ Please wait for your current download to finish before starting a new one.",
+        "already_downloading_short": "⏳ Wait for your current download to finish!",
         "btn_download_mp3": "🎵 Download Audio (MP3)",
         "downloading_audio": "🎵 Extracting audio (MP3)...",
         "link_expired": "⚠️ Link expired. Please resend it to download MP3.",
@@ -98,12 +110,20 @@ def get_lang(user_id: int, language_code: str | None = None) -> str:
     """Return user's saved language or auto-detect from language_code."""
     if user_id in _user_langs:
         return _user_langs[user_id]
+    if user_id:
+        saved = db.get_user_lang(user_id)
+        if saved in ("ru", "en"):
+            _user_langs[user_id] = saved
+            return saved
     return detect_lang(language_code)
 
 
 def set_lang(user_id: int, lang: str) -> None:
-    """Persist user's chosen language in memory."""
-    _user_langs[user_id] = "ru" if lang == "ru" else "en"
+    """Persist user's chosen language in memory and SQLite."""
+    normalized = "ru" if lang == "ru" else "en"
+    _user_langs[user_id] = normalized
+    if user_id:
+        db.set_user_lang(user_id, normalized)
 
 
 def t(key: str, lang: str = "ru", **kwargs: object) -> str:
