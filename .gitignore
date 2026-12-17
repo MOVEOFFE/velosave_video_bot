@@ -1,0 +1,10 @@
+.env
+cookies.txt
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.mp4
+*.mp3
+*.part
+.pytest_cache/
