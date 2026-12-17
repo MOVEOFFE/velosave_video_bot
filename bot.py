@@ -9,7 +9,9 @@ import socket
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
+import aiohttp
 import yt_dlp
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -28,14 +30,13 @@ from aiogram.types import (
     Message,
 )
 
+import config
 from config import (
     ADMIN_ID,
     BOT_TOKEN,
     BOT_USERNAME,
     COOKIES_FILE,
-    LOCAL_BOT_API_URL,
     MAX_CONCURRENT_DOWNLOADS,
-    MAX_FILE_SIZE_MB,
     is_admin,
 )
 from downloader import (
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 router = Router()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+_embedded_local_mode: bool = False
 
 
 @dataclass
@@ -104,9 +106,34 @@ def _format_error_text(result: DownloadResult, lang: str) -> str:
             "too_large",
             lang,
             size_mb=result.file_size_mb or 0.0,
-            limit_mb=MAX_FILE_SIZE_MB,
+            limit_mb=config.MAX_FILE_SIZE_MB,
         )
     return t(key, lang)
+
+
+def _prepare_media_input(file_path: str) -> FSInputFile | str:
+    """Use zero-copy file:// URI when embedded Local Bot API is active."""
+    if _embedded_local_mode:
+        try:
+            os.chmod(Path(file_path).parent, 0o755)
+            os.chmod(file_path, 0o644)
+        except OSError:
+            pass
+        return Path(file_path).resolve().as_uri()
+    return FSInputFile(file_path)
+
+
+async def _keep_chat_action(bot: Bot, chat_id: int, action: ChatAction) -> None:
+    """Periodically send chat action while downloading/uploading large files."""
+    try:
+        while True:
+            try:
+                await bot.send_chat_action(chat_id, action)
+            except TelegramAPIError:
+                pass
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
 
 
 def _build_admin_text() -> str:
@@ -114,10 +141,16 @@ def _build_admin_text() -> str:
     cookies_status = "✅ загружен" if cookies_exists else "⚪ отсутствует"
     ffmpeg_status = "✅ найден" if ensure_ffmpeg() else "❌ не найден"
     ytdlp_version = getattr(yt_dlp.version, "__version__", "unknown")
+    is_local_api = _embedded_local_mode or bool(config.LOCAL_BOT_API_URL)
     api_mode = (
-        f"Local Bot API (до {MAX_FILE_SIZE_MB} МБ)"
-        if LOCAL_BOT_API_URL
-        else f"Standard API (до {MAX_FILE_SIZE_MB} МБ)"
+        f"Local Bot API (до {config.MAX_FILE_SIZE_MB} МБ)"
+        if is_local_api
+        else f"Standard API (до {config.MAX_FILE_SIZE_MB} МБ)"
+    )
+    upgrade_hint = (
+        ""
+        if is_local_api
+        else "\n💡 <i>Для видео до 2000 МБ (2 ГБ) добавь TELEGRAM_API_ID и TELEGRAM_API_HASH в переменные окружения.</i>"
     )
     return (
         f"🛠 <b>Панель администратора</b> (@{BOT_USERNAME})\n\n"
@@ -133,6 +166,7 @@ def _build_admin_text() -> str:
         f"🎞 FFmpeg: {ffmpeg_status}\n"
         f"📦 yt-dlp: <code>{ytdlp_version}</code>\n\n"
         "💡 <i>Чтобы обновить cookies, отправь файл <code>cookies.txt</code> сюда в личку.</i>"
+        f"{upgrade_hint}"
     )
 
 
@@ -209,7 +243,7 @@ async def cmd_help(message: Message) -> None:
         ]
     )
     await message.reply(
-        t("help", lang, limit_mb=MAX_FILE_SIZE_MB),
+        t("help", lang, limit_mb=config.MAX_FILE_SIZE_MB),
         reply_markup=kb,
     )
 
@@ -316,60 +350,68 @@ async def handle_text_message(message: Message, bot: Bot) -> None:
 
     async with download_semaphore:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
-            try:
-                await bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO)
-            except TelegramAPIError:
-                pass
-
-            result = await download_video(url, tmp_dir)
-            if not result.success or not result.file_path:
-                stats.errors_count += 1
-                try:
-                    await status_msg.edit_text(_format_error_text(result, lang))
-                except TelegramAPIError:
-                    pass
-                return
-
-            token = url_cache.put(url)
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=t("btn_download_mp3", lang),
-                            callback_data=f"audio:{token}",
-                        )
-                    ]
-                ]
+            action_task = asyncio.create_task(
+                _keep_chat_action(bot, message.chat.id, ChatAction.UPLOAD_VIDEO)
             )
             try:
-                sent_msg = await message.reply_video(
-                    video=FSInputFile(result.file_path),
-                    caption=caption,
-                    width=result.width,
-                    height=result.height,
-                    duration=result.duration,
-                    supports_streaming=True,
-                    reply_markup=kb,
-                )
-                if sent_msg.video:
-                    media_cache.put_video(
-                        url,
-                        CachedVideo(
-                            file_id=sent_msg.video.file_id,
-                            width=result.width,
-                            height=result.height,
-                            duration=result.duration,
-                        ),
-                    )
-                stats.videos_downloaded += 1
-            except TelegramAPIError as exc:
-                stats.errors_count += 1
-                logger.warning("Failed to send video: %s", exc)
+                result = await download_video(url, tmp_dir)
+                if not result.success or not result.file_path:
+                    stats.errors_count += 1
+                    try:
+                        await status_msg.edit_text(_format_error_text(result, lang))
+                    except TelegramAPIError:
+                        pass
+                    return
+
                 try:
-                    await status_msg.edit_text(t("download_error", lang))
+                    await status_msg.edit_text(
+                        t("uploading_video", lang, size_mb=result.file_size_mb or 0.0)
+                    )
                 except TelegramAPIError:
                     pass
-                return
+
+                token = url_cache.put(url)
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=t("btn_download_mp3", lang),
+                                callback_data=f"audio:{token}",
+                            )
+                        ]
+                    ]
+                )
+                try:
+                    sent_msg = await message.reply_video(
+                        video=_prepare_media_input(result.file_path),
+                        caption=caption,
+                        width=result.width,
+                        height=result.height,
+                        duration=result.duration,
+                        supports_streaming=True,
+                        reply_markup=kb,
+                    )
+                    if sent_msg.video:
+                        media_cache.put_video(
+                            url,
+                            CachedVideo(
+                                file_id=sent_msg.video.file_id,
+                                width=result.width,
+                                height=result.height,
+                                duration=result.duration,
+                            ),
+                        )
+                    stats.videos_downloaded += 1
+                except TelegramAPIError as exc:
+                    stats.errors_count += 1
+                    logger.warning("Failed to send video: %s", exc)
+                    try:
+                        await status_msg.edit_text(t("download_error", lang))
+                    except TelegramAPIError:
+                        pass
+                    return
+            finally:
+                action_task.cancel()
 
     try:
         await status_msg.delete()
@@ -431,7 +473,7 @@ async def cb_download_audio(callback: CallbackQuery, bot: Bot) -> None:
 
             try:
                 sent_aud = await callback.message.reply_audio(
-                    audio=FSInputFile(result.file_path),
+                    audio=_prepare_media_input(result.file_path),
                     caption=caption,
                     title=result.title,
                     performer=result.uploader,
@@ -484,11 +526,83 @@ async def _setup_commands(bot: Bot) -> None:
             pass
 
 
+async def _start_embedded_bot_api() -> tuple[asyncio.subprocess.Process | None, str]:
+    """Start local telegram-bot-api binary if configured, else return external/empty URL."""
+    if config.LOCAL_BOT_API_URL:
+        return None, config.LOCAL_BOT_API_URL
+    if not config.CAN_START_EMBEDDED_API or not config.TELEGRAM_BOT_API_BIN:
+        return None, ""
+
+    api_dir = config.DATA_DIR / "tg-bot-api"
+    api_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.gettempdir()) / "tg-bot-api"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    bot_id = BOT_TOKEN.split(":", 1)[0]
+    marker = api_dir / f".cloud_logout_{bot_id}"
+    if not marker.exists():
+        logger.info("Performing one-time cloud logOut before starting Local Bot API...")
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/logOut",
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    body = await resp.text()
+                    logger.info("Cloud logOut response (%s): %s", resp.status, body)
+                    if resp.status in (200, 400, 401):
+                        marker.write_text("ok", encoding="utf-8")
+                        await asyncio.sleep(2)
+        except Exception as exc:
+            logger.warning("Cloud logOut request failed: %s", exc)
+
+    proc = await asyncio.create_subprocess_exec(
+        config.TELEGRAM_BOT_API_BIN,
+        "--local",
+        f"--api-id={config.TELEGRAM_API_ID}",
+        f"--api-hash={config.TELEGRAM_API_HASH}",
+        "--http-port=8081",
+        "--http-ip-address=127.0.0.1",
+        f"--dir={api_dir}",
+        f"--temp-dir={temp_dir}",
+        "--verbosity=1",
+    )
+
+    for _ in range(48):
+        if proc.returncode is not None:
+            break
+        try:
+            _, writer = await asyncio.open_connection("127.0.0.1", 8081)
+            writer.close()
+            await writer.wait_closed()
+            logger.info(
+                "Embedded Local Telegram Bot API started on http://127.0.0.1:8081 (max file size: %d MB)",
+                config.MAX_FILE_SIZE_MB,
+            )
+            return proc, "http://127.0.0.1:8081"
+        except OSError:
+            await asyncio.sleep(0.25)
+
+    logger.error("Embedded telegram-bot-api failed to start; falling back to Standard API (49 MB).")
+    if proc.returncode is None:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            proc.kill()
+    config.MAX_FILE_SIZE_MB = 49
+    return None, ""
+
+
 async def main() -> None:
-    session_kwargs: dict = {"timeout": 300}
-    if LOCAL_BOT_API_URL:
+    global _embedded_local_mode
+    embedded_proc, active_api_url = await _start_embedded_bot_api()
+    _embedded_local_mode = bool(embedded_proc is not None and active_api_url)
+
+    session_kwargs: dict = {"timeout": 900 if active_api_url else 300}
+    if active_api_url:
         session_kwargs["api"] = TelegramAPIServer.from_base(
-            LOCAL_BOT_API_URL, is_local=True
+            active_api_url, is_local=True
         )
     session = AiohttpSession(**session_kwargs)
     session._connector_init["family"] = socket.AF_INET
@@ -501,10 +615,33 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    await _setup_commands(bot)
-    logger.info("Starting @%s polling (admin_id=%s)...", BOT_USERNAME, ADMIN_ID)
-    await dp.start_polling(bot)
+    try:
+        for attempt in range(1, 4):
+            try:
+                await bot.delete_webhook(drop_pending_updates=True)
+                await _setup_commands(bot)
+                break
+            except TelegramAPIError as exc:
+                if attempt == 3:
+                    raise
+                logger.warning("Telegram startup attempt %d failed (%s), retrying...", attempt, exc)
+                await asyncio.sleep(2)
+
+        logger.info(
+            "Starting @%s polling (admin_id=%s, max_size=%d MB)...",
+            BOT_USERNAME,
+            ADMIN_ID,
+            config.MAX_FILE_SIZE_MB,
+        )
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+        if embedded_proc is not None and embedded_proc.returncode is None:
+            embedded_proc.terminate()
+            try:
+                await asyncio.wait_for(embedded_proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                embedded_proc.kill()
 
 
 if __name__ == "__main__":

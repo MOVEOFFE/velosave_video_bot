@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from config import COOKIES_FILE, COOKIES_FROM_BROWSER, MAX_FILE_SIZE_MB
+import config
 
 logger = logging.getLogger(__name__)
 
@@ -165,10 +165,14 @@ def _base_ydl_opts(output_dir: str) -> dict:
         "http_chunk_size": 10485760,
         "source_address": "0.0.0.0",
     }
-    if COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
-        opts["cookiefile"] = COOKIES_FILE
-    elif COOKIES_FROM_BROWSER:
-        opts["cookiesfrombrowser"] = (COOKIES_FROM_BROWSER,)
+    if (
+        config.COOKIES_FILE
+        and os.path.isfile(config.COOKIES_FILE)
+        and os.path.getsize(config.COOKIES_FILE) > 0
+    ):
+        opts["cookiefile"] = config.COOKIES_FILE
+    elif config.COOKIES_FROM_BROWSER:
+        opts["cookiesfrombrowser"] = (config.COOKIES_FROM_BROWSER,)
     return opts
 
 
@@ -219,24 +223,41 @@ def _download_video_sync(url: str, output_dir: str) -> DownloadResult:
     """Synchronous video download worker executed in a thread."""
     has_ffmpeg = ensure_ffmpeg()
     ydl_opts = _base_ydl_opts(output_dir)
-    limit = MAX_FILE_SIZE_MB
-    tier1_v = max(5, limit - 9)
-    tier2_v = max(5, limit - 15)
+    limit = config.MAX_FILE_SIZE_MB
 
     ydl_opts["progress_hooks"] = [_make_size_guard_hook(limit)]
 
     if has_ffmpeg:
-        ydl_opts["format_sort"] = ["res:720", "vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
-        ydl_opts["format"] = (
-            f"best[ext=mp4][filesize<{limit}M]/"
-            f"best[ext=mp4][filesize_approx<{limit}M]/"
-            f"bestvideo[ext=mp4][filesize<{tier1_v}M]+bestaudio[ext=m4a][filesize<9M]/"
-            f"bestvideo[ext=mp4][filesize<{tier2_v}M]+bestaudio[ext=m4a][filesize<15M]/"
-            f"bestvideo[ext=mp4][filesize_approx<{tier1_v}M]+bestaudio[ext=m4a][filesize_approx<9M]/"
-            f"bestvideo[ext=mp4][filesize_approx<{tier2_v}M]+bestaudio[ext=m4a][filesize_approx<15M]/"
-            f"bestvideo[filesize<{tier2_v}M]+bestaudio[filesize<15M]/"
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-        )
+        ydl_opts["format_sort"] = [
+            "res:720",
+            "fps:30",
+            "vcodec:h264",
+            "acodec:aac",
+            "ext:mp4:m4a",
+        ]
+        if limit > 100:
+            v_limit = max(100, limit - 100)
+            ydl_opts["format"] = (
+                "best[ext=mp4][filesize<800M]/"
+                "best[ext=mp4][filesize_approx<800M]/"
+                "bestvideo[ext=mp4][filesize<700M]+bestaudio[ext=m4a][filesize<100M]/"
+                "bestvideo[ext=mp4][filesize_approx<700M]+bestaudio[ext=m4a][filesize_approx<100M]/"
+                f"bestvideo[ext=mp4][filesize<{v_limit}M]+bestaudio[ext=m4a][filesize<100M]/"
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            )
+        else:
+            tier1_v = max(5, limit - 9)
+            tier2_v = max(5, limit - 15)
+            ydl_opts["format"] = (
+                f"best[ext=mp4][filesize<{limit}M]/"
+                f"best[ext=mp4][filesize_approx<{limit}M]/"
+                f"bestvideo[ext=mp4][filesize<{tier1_v}M]+bestaudio[ext=m4a][filesize<9M]/"
+                f"bestvideo[ext=mp4][filesize<{tier2_v}M]+bestaudio[ext=m4a][filesize<15M]/"
+                f"bestvideo[ext=mp4][filesize_approx<{tier1_v}M]+bestaudio[ext=m4a][filesize_approx<9M]/"
+                f"bestvideo[ext=mp4][filesize_approx<{tier2_v}M]+bestaudio[ext=m4a][filesize_approx<15M]/"
+                f"bestvideo[filesize<{tier2_v}M]+bestaudio[filesize<15M]/"
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            )
         ydl_opts["merge_output_format"] = "mp4"
     else:
         ydl_opts["format"] = f"best[ext=mp4][filesize<{limit}M]/best[ext=mp4]/best"
@@ -265,7 +286,7 @@ def _download_video_sync(url: str, output_dir: str) -> DownloadResult:
         return DownloadResult(success=False, error_key="download_error")
 
     size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    if size_mb > MAX_FILE_SIZE_MB:
+    if size_mb > config.MAX_FILE_SIZE_MB:
         return DownloadResult(
             success=False,
             error_key="too_large",
@@ -317,7 +338,7 @@ def _download_audio_sync(url: str, output_dir: str) -> DownloadResult:
         return DownloadResult(success=False, error_key="download_error")
 
     size_mb = os.path.getsize(file_path) / (1024 * 1024)
-    if size_mb > MAX_FILE_SIZE_MB:
+    if size_mb > config.MAX_FILE_SIZE_MB:
         return DownloadResult(
             success=False,
             error_key="too_large",

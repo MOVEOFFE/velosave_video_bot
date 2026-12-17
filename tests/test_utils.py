@@ -135,6 +135,7 @@ class TestLocalesAndConfig(unittest.TestCase):
             "lang_changed",
             "send_link_prompt",
             "downloading_video",
+            "uploading_video",
             "btn_download_mp3",
             "downloading_audio",
             "link_expired",
@@ -192,7 +193,7 @@ class TestDownloaderMocked(unittest.TestCase):
                 self.assertEqual(res.height, 1280)
 
             with patch("downloader.yt_dlp.YoutubeDL", return_value=mock_ydl), patch(
-                "downloader.MAX_FILE_SIZE_MB", 0
+                "downloader.config.MAX_FILE_SIZE_MB", 0
             ):
                 res_large = downloader._download_video_sync("https://youtu.be/abc", tmp_dir)
                 self.assertFalse(res_large.success)
